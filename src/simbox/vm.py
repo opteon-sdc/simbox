@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from simbox import progress
 from simbox.errors import DiskSpaceError, ProfileError, QmpError, VmError
 from simbox.optimize import (
     _MAX_TOML_BYTES,
@@ -1428,6 +1429,7 @@ class VmManager:
             cmd_timeout = deadline - time.monotonic()
             if cmd_timeout <= 0.0:
                 raise VmError(f"Starting VM {clean_name!r} timed out after {clean_timeout:g}s")
+            progress.update("launching QEMU via reims-ctl")
             proc = self._run_cmd(argv, timeout=cmd_timeout, action=f"reims-ctl start {clean_name}")
         if pin:
             remaining = deadline - time.monotonic()
@@ -1436,6 +1438,7 @@ class VmManager:
                     f"VM {clean_name!r} started, but vCPU pinning failed: "
                     f"timed out after {clean_timeout:g}s"
                 )
+            progress.update("pinning vCPU threads")
             try:
                 self._wait_and_pin_vm(clean_name, max_wait=min(10.0, remaining))
             except (VmError, QmpError) as exc:
@@ -1663,6 +1666,7 @@ class VmManager:
 
         resumed = False
         try:
+            progress.update("pausing VM into standby")
             standby_info = self.standby_vm(clean_name, proc_root=proc_root)
             if standby_info.get("running") is not False:
                 if standby_info.get("running") is True:
@@ -1678,6 +1682,7 @@ class VmManager:
             standby_cpu_pct: float | None = None
             if clean_settle > 0.0:
                 ticks_before = _read_proc_cpu_ticks(pid, proc_root=proc_root)
+                progress.update(f"sampling standby CPU for {clean_settle:g}s")
                 t0 = time.monotonic()
                 time.sleep(clean_settle)
                 dt = max(1e-6, time.monotonic() - t0)
@@ -1697,6 +1702,7 @@ class VmManager:
                         delta_ticks = max(0, ticks_after - ticks_before)
                         standby_cpu_pct = round(((delta_ticks / clk_tck) / dt) * 100.0, 2)
 
+            progress.update("waking VM")
             wake_res = self.wake_vm(
                 clean_name,
                 wait_ssh=(ssh_config is not None),
@@ -1864,6 +1870,7 @@ class VmManager:
                     f"Timed out waiting for SSH on VM {clean_name!r} after {clean_timeout:g}s",
                     hint="Increase --timeout or verify the guest has Remote Login (SSH) enabled.",
                 )
+            progress.update("waiting for guest SSH")
             ssh_started = time.monotonic()
             ready = GuestSshClient(ssh_config).wait_ready(
                 timeout_seconds=remaining,

@@ -818,7 +818,12 @@ class TestEngineInstallLifecycle:
         current_v2_blob = {"archive": archive_v2, "sha": sha_v2}
 
         def fake_download(
-            url: str, dest: Path, timeout: float = 120.0, *, max_bytes: int = 0
+            url: str,
+            dest: Path,
+            timeout: float = 120.0,
+            *,
+            max_bytes: int = 0,
+            progress_what: str | None = None,
         ) -> Path:
             if url.endswith("v1.tar.gz"):
                 dest.write_bytes(archive_v1.read_bytes())
@@ -907,7 +912,12 @@ class TestEngineInstallLifecycle:
         ]
 
         def fake_download(
-            url: str, dest: Path, timeout: float = 120.0, *, max_bytes: int = 0
+            url: str,
+            dest: Path,
+            timeout: float = 120.0,
+            *,
+            max_bytes: int = 0,
+            progress_what: str | None = None,
         ) -> Path:
             if url.endswith("v1.tar.gz"):
                 dest.write_bytes(archive.read_bytes())
@@ -989,6 +999,7 @@ class TestEngineInstallLifecycle:
             cwd: Path | None = None,
             env: dict[str, str] | None = None,
             timeout: float = 300.0,
+            on_output: object = None,
         ) -> subprocess.CompletedProcess[str]:
             calls.append((cmd, env))
             if cmd[1] == "clone":
@@ -1040,6 +1051,7 @@ class TestEngineInstallLifecycle:
             cwd: Path | None = None,
             env: dict[str, str] | None = None,
             timeout: float = 300.0,
+            on_output: object = None,
         ) -> subprocess.CompletedProcess[str]:
             recorded.append(cmd)
             if "checkout" in cmd:
@@ -1164,7 +1176,12 @@ class TestEngineInstallLifecycle:
         blob = {"archive": archive_old, "sha": sha_old}
 
         def fake_download(
-            url: str, dest: Path, timeout: float = 120.0, *, max_bytes: int = 0
+            url: str,
+            dest: Path,
+            timeout: float = 120.0,
+            *,
+            max_bytes: int = 0,
+            progress_what: str | None = None,
         ) -> Path:
             if url.endswith("a.tar.gz"):
                 dest.write_bytes(blob["archive"].read_bytes())
@@ -1363,6 +1380,7 @@ esac
             cwd: Path | None = None,
             env: dict[str, str] | None = None,
             timeout: float = 300.0,
+            on_output: object = None,
         ) -> subprocess.CompletedProcess[str]:
             if len(cmd) > 1 and cmd[1] == "clone":
                 script = paths.engine_source_dir / "scripts" / "install-ctl.sh"
@@ -1415,6 +1433,7 @@ esac
             cwd: Path | None = None,
             env: dict[str, str] | None = None,
             timeout: float = 300.0,
+            on_output: object = None,
         ) -> subprocess.CompletedProcess[str]:
             if cmd[0].endswith("bash"):
                 assert "--disable-spice" in Path(cmd[1]).read_text(encoding="utf-8")
@@ -1610,6 +1629,7 @@ esac
             cwd: Path | None = None,
             env: dict[str, str] | None = None,
             timeout: float = 300.0,
+            on_output: object = None,
         ) -> subprocess.CompletedProcess[str]:
             if len(cmd) > 1 and cmd[1] == "clone":
                 script = paths.engine_source_dir / "scripts" / "install-ctl.sh"
@@ -1723,6 +1743,7 @@ esac
             cwd: Path | None = None,
             env: dict[str, str] | None = None,
             timeout: float = 300.0,
+            on_output: object = None,
         ) -> subprocess.CompletedProcess[str]:
             if cmd[0].endswith("bash"):
                 assert "tb-size=2048" in host_rs_path.read_text(encoding="utf-8")
@@ -1814,6 +1835,7 @@ esac
             cwd: Path | None = None,
             env: dict[str, str] | None = None,
             timeout: float = 300.0,
+            on_output: object = None,
         ) -> subprocess.CompletedProcess[str]:
             if len(cmd) > 1 and cmd[1] == "clone":
                 script = paths.engine_source_dir / "scripts" / "install-ctl.sh"
@@ -1928,6 +1950,7 @@ esac
             cwd: Path | None = None,
             env: dict[str, str] | None = None,
             timeout: float = 300.0,
+            on_output: object = None,
         ) -> subprocess.CompletedProcess[str]:
             if len(cmd) > 1 and cmd[1] == "clone":
                 script = paths.engine_source_dir / "scripts" / "install-ctl.sh"
@@ -2028,6 +2051,7 @@ esac
             cwd: Path | None = None,
             env: dict[str, str] | None = None,
             timeout: float = 300.0,
+            on_output: object = None,
         ) -> subprocess.CompletedProcess[str]:
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
@@ -2163,6 +2187,7 @@ esac
             cwd: Path | None = None,
             env: dict[str, str] | None = None,
             timeout: float = 300.0,
+            on_output: object = None,
         ) -> subprocess.CompletedProcess[str]:
             if cmd[0].endswith("bash"):
                 _make_exec(fake_home / ".cargo" / "bin" / "reims-ctl")
@@ -2378,6 +2403,7 @@ esac
             cwd: Path | None = None,
             env: dict[str, str] | None = None,
             timeout: float = 300.0,
+            on_output: object = None,
         ) -> subprocess.CompletedProcess[str]:
             if cmd[0].endswith("bash"):
                 _make_exec(fake_home / ".cargo" / "bin" / "reims-ctl")
@@ -2415,6 +2441,7 @@ esac
             cwd: Path | None = None,
             env: dict[str, str] | None = None,
             timeout: float = 300.0,
+            on_output: object = None,
         ) -> subprocess.CompletedProcess[str]:
             if cmd[0].endswith("bash"):
                 raise EngineInstallError("primary build failure")
@@ -2921,6 +2948,7 @@ esac
             cwd: Path | None = None,
             env: dict[str, str] | None = None,
             timeout: float = 300.0,
+            on_output: object = None,
         ) -> subprocess.CompletedProcess[str]:
             if cmd[0].endswith("bash"):
                 reims_ctl.write_text(f"#!/bin/sh\n# {build_tag[0]}\nexit 0\n", encoding="utf-8")
@@ -2983,6 +3011,7 @@ esac
             cwd: Path | None = None,
             env: dict[str, str] | None = None,
             timeout: float = 300.0,
+            on_output: object = None,
         ) -> subprocess.CompletedProcess[str]:
             if cmd[0].endswith("bash"):
                 observed_arm_script.append(Path(cmd[1]).read_text(encoding="utf-8"))
@@ -3044,6 +3073,7 @@ esac
             cwd: Path | None = None,
             env: dict[str, str] | None = None,
             timeout: float = 300.0,
+            on_output: object = None,
         ) -> subprocess.CompletedProcess[str]:
             if cmd[0].endswith("bash"):
                 observed_rv_script.append(Path(cmd[1]).read_text(encoding="utf-8"))
@@ -3187,6 +3217,7 @@ esac
             cwd: Path | None = None,
             env: dict[str, str] | None = None,
             timeout: float = 300.0,
+            on_output: object = None,
         ) -> subprocess.CompletedProcess[str]:
             if cmd[0].endswith("bash"):
                 observed_scripts.append(Path(cmd[1]).read_text(encoding="utf-8"))
@@ -3243,6 +3274,7 @@ esac
             cwd: Path | None = None,
             env: dict[str, str] | None = None,
             timeout: float = 300.0,
+            on_output: object = None,
         ) -> subprocess.CompletedProcess[str]:
             if cmd[0].endswith("bash"):
                 observed_darwin.append(Path(cmd[1]).read_text(encoding="utf-8"))
@@ -3356,6 +3388,7 @@ esac
             cwd: Path | None = None,
             env: dict[str, str] | None = None,
             timeout: float = 300.0,
+            on_output: object = None,
         ) -> subprocess.CompletedProcess[str]:
             if cmd[0].endswith("bash"):
                 _make_exec(custom_ctl, content="#!/bin/sh\n# fresh-custom-root-binary\nexit 0\n")
@@ -3402,6 +3435,7 @@ esac
             cwd: Path | None = None,
             env: dict[str, str] | None = None,
             timeout: float = 300.0,
+            on_output: object = None,
         ) -> subprocess.CompletedProcess[str]:
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
@@ -3455,6 +3489,7 @@ esac
             cwd: Path | None = None,
             env: dict[str, str] | None = None,
             timeout: float = 300.0,
+            on_output: object = None,
         ) -> subprocess.CompletedProcess[str]:
             if cmd[0].endswith("bash"):
                 _make_exec(
@@ -3621,6 +3656,7 @@ esac
             cwd: Path | None = None,
             env: dict[str, str] | None = None,
             timeout: float = 300.0,
+            on_output: object = None,
         ) -> subprocess.CompletedProcess[str]:
             if cmd[0].endswith("bash"):
                 _make_exec(ctl_bin, content="#!/bin/sh\n# ctl-partial\nexit 0\n")
@@ -4038,6 +4074,7 @@ esac
             cwd: Path | None = None,
             env: dict[str, str] | None = None,
             timeout: float = 300.0,
+            on_output: object = None,
         ) -> subprocess.CompletedProcess[str]:
             if cmd[0].endswith("bash"):
                 assert env is not None
@@ -4146,6 +4183,7 @@ esac
             cwd: Path | None = None,
             env: dict[str, str] | None = None,
             timeout: float = 300.0,
+            on_output: object = None,
         ) -> subprocess.CompletedProcess[str]:
             if cmd[0].endswith("bash"):
                 _make_exec(
@@ -4388,6 +4426,7 @@ esac
             cwd: Path | None = None,
             env: dict[str, str] | None = None,
             timeout: float = 300.0,
+            on_output: object = None,
         ) -> subprocess.CompletedProcess[str]:
             if cmd[0].endswith("bash"):
                 _make_exec(
@@ -4579,6 +4618,7 @@ esac
             cwd: Path | None = None,
             env: dict[str, str] | None = None,
             timeout: float = 300.0,
+            on_output: object = None,
         ) -> subprocess.CompletedProcess[str]:
             if cmd[0].endswith("bash"):
                 phase_lock_states["build"] = (_is_locked(cargo_lock), _is_locked(xdg_lock))
@@ -4664,6 +4704,7 @@ esac
             cwd: Path | None = None,
             env: dict[str, str] | None = None,
             timeout: float = 300.0,
+            on_output: object = None,
         ) -> subprocess.CompletedProcess[str]:
             if cmd[0].endswith("bash"):
                 patched_scripts_seen.append(uring_script.read_text(encoding="utf-8"))
@@ -4876,6 +4917,7 @@ esac
             cwd: Path | None = None,
             env: dict[str, str] | None = None,
             timeout: float = 300.0,
+            on_output: object = None,
         ) -> subprocess.CompletedProcess[str]:
             raise EngineInstallError("stop-after-cleanup")
 
@@ -5134,6 +5176,7 @@ esac
             cwd: Path | None = None,
             env: dict[str, str] | None = None,
             timeout: float = 300.0,
+            on_output: object = None,
         ) -> subprocess.CompletedProcess[str]:
             if cmd[0].endswith("bash"):
                 assert env is not None
@@ -5366,6 +5409,7 @@ esac
                 cwd: Path | None = None,
                 env: dict[str, str] | None = None,
                 timeout: float = 300.0,
+                on_output: object = None,
             ) -> subprocess.CompletedProcess[str]:
                 if cmd[0].endswith("bash"):
                     assert env is not None
@@ -5962,6 +6006,7 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
             cwd: Path | None = None,
             env: dict[str, str] | None = None,
             timeout: float = 300.0,
+            on_output: object = None,
         ) -> subprocess.CompletedProcess[str]:
             if cmd[0].endswith("bash"):
                 observed_qemu_rs.append(qemu_rs.read_text(encoding="utf-8"))
@@ -6059,6 +6104,7 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
             cwd: Path | None = None,
             env: dict[str, str] | None = None,
             timeout: float = 300.0,
+            on_output: object = None,
         ) -> subprocess.CompletedProcess[str]:
             if cmd[0].endswith("bash"):
                 assert "num-queues=4" in qemu_rs.read_text(encoding="utf-8")
@@ -6087,6 +6133,7 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
             cwd: Path | None = None,
             env: dict[str, str] | None = None,
             timeout: float = 300.0,
+            on_output: object = None,
         ) -> subprocess.CompletedProcess[str]:
             if cmd[0].endswith("bash"):
                 observed_no_opt.append(qemu_rs.read_text(encoding="utf-8"))

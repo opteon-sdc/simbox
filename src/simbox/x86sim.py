@@ -19,12 +19,13 @@ import struct
 import subprocess
 import tempfile
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from simbox import progress
 from simbox._png import validate_png_file_with_identity
 from simbox.errors import (
     DiskSpaceError,
@@ -42,6 +43,7 @@ from simbox.paths import (
     find_x86sim_binary,
     xdg_data_home,
 )
+from simbox.streaming import run_streaming
 
 if TYPE_CHECKING:
     from simbox.iphone import GuestSshClient
@@ -1431,6 +1433,60 @@ def _build_x86sim_env(
     return env
 
 
+_CURL_SIZE_RE = re.compile(r"^([0-9]{1,12}(?:\.[0-9]{1,3})?)([kMGTP]?)$")
+_CURL_TIME_RE = re.compile(r"^[0-9]{1,3}(?::[0-9]{2}){1,2}$")
+_CURL_RESUME_RE = re.compile(r"Resuming transfer from byte position ([0-9]{1,15})\b")
+_CURL_UNITS = {"": 1, "k": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40, "P": 1 << 50}
+
+
+def _parse_curl_size(token: str) -> int | None:
+    """Parse a curl meter size (``512``, ``4096k``, ``1.2G``); None for ``--`` or junk."""
+    match = _CURL_SIZE_RE.match(token)
+    if match is None:
+        return None
+    return int(float(match.group(1)) * _CURL_UNITS[match.group(2)])
+
+
+class _RuntimeFetchProgress:
+    """Follow ``x86sim runtime fetch`` output: curl's meter, then decrypt + unpack.
+
+    curl's meter records look like ``45 9.8G 45 4.4G 0 0 52.1M 0 0:03:12 0:01:26 0:01:46
+    55.0M``: total, received, ..., time left, current speed. A resumed download's meter only
+    counts the rest, so the offset from ``Resuming transfer from byte position N`` is added
+    (the same reading x86sim's own launcher does).
+    """
+
+    def __init__(self, build: str) -> None:
+        self._build = build
+        self._resumed = 0
+        self._download_done = False
+
+    def __call__(self, record: str) -> None:
+        resume = _CURL_RESUME_RE.search(record)
+        if resume is not None:
+            self._resumed = int(resume.group(1))
+            return
+        words = record.split()
+        if len(words) >= 12 and words[0].isascii() and words[0].isdigit():
+            total = _parse_curl_size(words[1])
+            received = _parse_curl_size(words[3])
+            if total is None or received is None or total <= 0:
+                return
+            total += self._resumed
+            received += self._resumed
+            status = progress.transfer_status(f"downloading runtime {self._build}", received, total)
+            eta = words[10]
+            if _CURL_TIME_RE.match(eta) and received < total:
+                status += f" ETA {eta}"
+            progress.update(status)
+            if received >= total:
+                self._download_done = True
+                progress.update(f"decrypting and unpacking runtime {self._build}")
+            return
+        if self._download_done and record.strip():
+            progress.update(f"decrypting and unpacking runtime {self._build}")
+
+
 def _run_x86sim(
     binary_path: Path,
     args: Sequence[str],
@@ -1439,6 +1495,7 @@ def _run_x86sim(
     env_overrides: Mapping[str, str] | None = None,
     allowed_returncodes: frozenset[int] = frozenset({0}),
     cwd: Path | str | None = None,
+    on_output: Callable[[str], None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     clean_timeout = _validate_timeout(timeout)
     clean_cwd: str | None = (
@@ -1465,6 +1522,23 @@ def _run_x86sim(
         if clean_cwd is not None:
             run_kwargs["cwd"] = clean_cwd
         try:
+            if on_output is not None:
+                streamed = run_streaming(
+                    argv,
+                    timeout=clean_timeout,
+                    on_record=on_output,
+                    cwd=clean_cwd,
+                    env=run_env,
+                    max_capture_bytes=_MAX_OUTPUT_CHARS * 4,
+                )
+                if getattr(streamed, "stdout_truncated", False) or getattr(
+                    streamed, "stderr_truncated", False
+                ):
+                    raise HostCheckError(
+                        f"x86sim command output exceeded {_MAX_OUTPUT_CHARS} characters: "
+                        f"{' '.join(args)}"
+                    )
+                return streamed
             return subprocess.run(argv, **run_kwargs)
         except subprocess.TimeoutExpired as exc:
             raise SubprocessError(
@@ -1550,7 +1624,8 @@ def _run_x86sim_interactive(
     if clean_cwd is not None:
         run_kwargs["cwd"] = clean_cwd
     try:
-        proc = subprocess.run(argv, **run_kwargs)
+        with progress.suspended():
+            proc = subprocess.run(argv, **run_kwargs)
     except subprocess.TimeoutExpired as exc:
         raise SubprocessError(
             f"x86sim command timed out after {clean_timeout:.1f}s: {' '.join(args)}",
@@ -1866,6 +1941,7 @@ def _download_x86sim_file(
     *,
     max_bytes: int,
     timeout: float,
+    progress_what: str | None = None,
 ) -> Path:
     import http.client
     import urllib.error
@@ -1899,6 +1975,7 @@ def _download_x86sim_file(
                 deadline=deadline,
                 url=url,
                 sink=sink,
+                progress_what=progress_what,
             )
             sink.flush()
             os.fsync(sink.fileno())
@@ -2137,6 +2214,7 @@ def install_x86sim(
                 hint="Free at least 1 GiB in SIMBOX_HOME before installing x86sim.",
             )
 
+        progress.update("checking x86sim releases")
         releases = _fetch_x86sim_releases(
             tag=tag,
             timeout=min(clean_timeout, 60.0),
@@ -2228,6 +2306,7 @@ def install_x86sim(
         try:
             assert stage_dir is not None
             sums_path = stage_dir / "SHA256SUMS"
+            progress.update(f"downloading SHA256SUMS for x86sim {selected.version}")
             _download_x86sim_file(
                 selected.checksums_asset.download_url,
                 sums_path,
@@ -2251,7 +2330,9 @@ def install_x86sim(
                 staged_appimage,
                 max_bytes=MAX_X86SIM_APPIMAGE_BYTES,
                 timeout=clean_timeout,
+                progress_what=f"downloading x86sim {selected.version}",
             )
+            progress.update("verifying SHA-256 checksum")
             actual_sha = verify_sha256(staged_appimage, expected_sha)
             _verify_elf64_x86_64(staged_appimage)
             try:
@@ -3226,6 +3307,7 @@ def setup_x86sim_xcode_parts(
         ) from exc
 
     resolved_bin = resolve_x86sim_binary(binary_path, paths=paths)
+    progress.update(f"extracting simulator parts from {resolved_src.name}")
     proc = _run_x86sim(
         resolved_bin,
         ["ctl", "xip", "applesim", str(resolved_src)],
@@ -3236,6 +3318,7 @@ def setup_x86sim_xcode_parts(
     models_warning: str | None = None
     if include_3d_models:
         try:
+            progress.update("extracting 3D device models")
             dm_proc = _run_x86sim(
                 resolved_bin,
                 ["ctl", "xip", "devicemodels", str(resolved_src)],
@@ -3254,6 +3337,13 @@ def setup_x86sim_xcode_parts(
         "models_extracted": models_extracted,
         "models_warning": models_warning,
     }
+
+
+def _copy_progress(what: str, expected: int | None) -> Callable[[int], None]:
+    def _report(done: int) -> None:
+        progress.update(progress.transfer_status(what, done, expected))
+
+    return _report
 
 
 def setup_x86sim_xcode_parts_from_vm(
@@ -3284,6 +3374,8 @@ def setup_x86sim_xcode_parts_from_vm(
         'PKG=$(CDPATH= cd -- "$XAPP/Contents/Resources/Packages" && pwd -P)'
         "/XcodeSystemResources.pkg; "
         'printf "PKG=%s\\n" "$PKG"; '
+        # BSD stat (macOS): the size lets the host show a real copy percentage.
+        'printf "PKG_SIZE=%s\\n" "$(stat -f %z "$PKG" 2>/dev/null || echo 0)"; '
         'V68=""; '
         "for CAND in "
         '"$XAPP/Contents/Developer/Platforms/iPhoneOS.platform/Library/Developer/'
@@ -3297,9 +3389,11 @@ def setup_x86sim_xcode_parts_from_vm(
         'V68=$(find "$XAPP/Contents" -maxdepth 12 -name "V68.usdz" '
         "-type f 2>/dev/null | head -n 1 || true); "
         "fi; "
-        'if [ -n "$V68" ]; then printf "V68=%s\\n" "$V68"; fi'
+        'if [ -n "$V68" ]; then printf "V68=%s\\n" "$V68"; '
+        'printf "V68_SIZE=%s\\n" "$(stat -f %z "$V68" 2>/dev/null || echo 0)"; fi'
     )
     probe_cmd = f"bash -c {shlex.quote(probe_script)}"
+    progress.update("locating Xcode inside the macOS VM")
     probe = ssh_client.run(probe_cmd, timeout=min(clean_timeout, 30.0), retry_on_stale_mux=True)
     if probe.returncode != 0:
         raise IphoneBridgeError(
@@ -3312,8 +3406,14 @@ def setup_x86sim_xcode_parts_from_vm(
 
     pkg_remote: str | None = None
     v68_remote: str | None = None
+    pkg_expected: int | None = None
+    v68_expected: int | None = None
     for line in probe.stdout.splitlines():
-        if line.startswith("PKG="):
+        if line.startswith("PKG_SIZE="):
+            pkg_expected = progress.parse_content_length(line.removeprefix("PKG_SIZE="))
+        elif line.startswith("V68_SIZE="):
+            v68_expected = progress.parse_content_length(line.removeprefix("V68_SIZE="))
+        elif line.startswith("PKG="):
             pkg_remote = line.removeprefix("PKG=").strip()
         elif line.startswith("V68="):
             v68_remote = line.removeprefix("V68=").strip()
@@ -3331,17 +3431,20 @@ def setup_x86sim_xcode_parts_from_vm(
         ) from exc
     try:
         local_pkg = tmp_dir / "XcodeSystemResources.pkg"
+        progress.update("copying XcodeSystemResources.pkg from the VM")
         pkg_size = ssh_client.run_stdout_to_file(
             f"cat -- {shlex.quote(pkg_remote)}",
             local_pkg,
             max_bytes=MAX_XCODE_PKG_BYTES,
             timeout=min(clean_timeout, 300.0),
+            on_bytes=_copy_progress("copying XcodeSystemResources.pkg from the VM", pkg_expected),
         )
         if pkg_size <= 0:
             raise IphoneBridgeError(
                 f"Downloaded XcodeSystemResources.pkg is empty ({pkg_size} bytes)"
             )
 
+        progress.update("extracting simulator parts")
         proc = _run_x86sim(
             resolved_bin,
             ["ctl", "xip", "applesim", str(local_pkg)],
@@ -3354,11 +3457,13 @@ def setup_x86sim_xcode_parts_from_vm(
         if include_3d_models and v68_remote and not _has_control_chars(v68_remote):
             try:
                 local_v68 = tmp_dir / "V68.usdz"
+                progress.update("copying 3D device model from the VM")
                 v68_size = ssh_client.run_stdout_to_file(
                     f"cat -- {shlex.quote(v68_remote)}",
                     local_v68,
                     max_bytes=MAX_USDZ_BYTES,
                     timeout=min(clean_timeout, 180.0),
+                    on_bytes=_copy_progress("copying 3D device model from the VM", v68_expected),
                 )
                 if v68_size > 0:
                     dm_dir = _x86sim_devicemodels_dir(env_overrides)
@@ -3425,6 +3530,7 @@ class NativeSimulatorClient:
         *,
         timeout: float = DEFAULT_X86SIM_TIMEOUT,
         allowed_returncodes: frozenset[int] = frozenset({0}),
+        on_output: Callable[[str], None] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         return _run_x86sim(
             self.binary,
@@ -3432,6 +3538,7 @@ class NativeSimulatorClient:
             timeout=timeout,
             env_overrides=self._env_overrides,
             allowed_returncodes=allowed_returncodes,
+            on_output=on_output,
         )
 
     def status(self, *, no_aot: bool = False, timeout: float = 45.0) -> X86SimReadiness:
@@ -3607,7 +3714,12 @@ class NativeSimulatorClient:
             raise IphoneBridgeError(
                 f"Failed to prepare x86sim data directory {data_dir}: {exc}"
             ) from exc
-        proc = self._run(["runtime", "fetch", clean_build], timeout=clean_timeout)
+        progress.update(f"downloading simulator runtime {clean_build} (several GB)")
+        proc = self._run(
+            ["runtime", "fetch", clean_build],
+            timeout=clean_timeout,
+            on_output=_RuntimeFetchProgress(clean_build),
+        )
         last_line = next(
             (line.strip() for line in reversed(proc.stdout.splitlines()) if line.strip()),
             "",
@@ -5130,7 +5242,8 @@ class NativeSimulatorClient:
                 argv = build_x86sim_argv(self.binary, args)
                 env = _build_x86sim_env(self.binary, self._env_overrides)
                 try:
-                    fg_proc = subprocess.run(argv, env=env, check=False)
+                    with progress.suspended():
+                        fg_proc = subprocess.run(argv, env=env, check=False)
                 except KeyboardInterrupt:
                     return {
                         "action": clean_action,

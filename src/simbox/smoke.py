@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypedDict
 
+from simbox import progress
 from simbox._png import ADAM7_PASSES, parse_and_validate_png_file
 from simbox.errors import IphoneBridgeError, SimboxError
 from simbox.iphone import (
@@ -952,6 +953,7 @@ def run_iphone_smoke_test(
         )
 
     current_step = "check_environment"
+    progress.update("checking guest macOS/Xcode")
     try:
         prefetched_devices: list[SimulatorDevice] | None = None
         if type(bridge) is IphoneBridge:
@@ -975,6 +977,7 @@ def run_iphone_smoke_test(
         )
 
         current_step = "list_devices"
+        progress.update("listing simulators")
         devices = prefetched_devices if prefetched_devices is not None else bridge.list_devices()
         selected = _select_simulator_device(devices, device)
         steps.append(
@@ -995,26 +998,31 @@ def run_iphone_smoke_test(
         state_lower = selected.state.lower()
         if state_lower not in ("booted", "booting"):
             current_step = "boot"
+            progress.update("booting simulator")
             boot_msg = bridge.boot(selected.udid, **boot_kwargs)
             steps.append({"step": "boot", "ok": True, "detail": boot_msg})
         current_step = "bootstatus"
+        progress.update("waiting for SpringBoard")
         status_msg = bridge.wait_booted(selected.udid, **boot_kwargs)
         steps.append({"step": "bootstatus", "ok": True, "detail": status_msg})
 
         if validated_app is not None:
             current_step = "install_app"
+            progress.update("installing app")
             install_msg = bridge.install_app(selected.udid, validated_app, **action_kwargs)
             steps.append({"step": "install_app", "ok": True, "detail": install_msg})
 
         launched_or_opened = False
         if clean_bundle_id is not None:
             current_step = "launch_app"
+            progress.update("launching app")
             launch_msg = bridge.launch_app(selected.udid, clean_bundle_id, **action_kwargs)
             steps.append({"step": "launch_app", "ok": True, "detail": launch_msg})
             launched_or_opened = True
 
         if clean_url is not None:
             current_step = "open_url"
+            progress.update("opening URL")
             open_msg = bridge.open_url(selected.udid, clean_url, **action_kwargs)
             url_opened = clean_url
             steps.append({"step": "open_url", "ok": True, "detail": open_msg})
@@ -1022,6 +1030,7 @@ def run_iphone_smoke_test(
 
         if launched_or_opened and clean_settle > 0.0:
             current_step = "settle"
+            progress.update("letting the UI settle")
             _sleep(clean_settle)
 
         raw_capture_dir = final_out.parent if final_out is not None else SimboxPaths().logs_dir
@@ -1036,6 +1045,7 @@ def run_iphone_smoke_test(
         for attempt in range(1, max_capture_attempts + 1):
             capture_attempt = attempt
             current_step = "screenshot"
+            progress.update("capturing screenshot")
             fd, tmp_name = tempfile.mkstemp(prefix=tmp_prefix, suffix=".png", dir=str(capture_dir))
             os.close(fd)
             captured_tmp = Path(tmp_name)
@@ -1052,6 +1062,7 @@ def run_iphone_smoke_test(
                 screenshot_bytes = 0
 
             current_step = "verify_png"
+            progress.update("verifying screenshot")
             non_blank, png_meta = is_png_non_blank(captured_actual)
             if non_blank:
                 break

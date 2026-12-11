@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from simbox import progress
 from simbox.errors import QmpError, SshError, VmError
 from simbox.iphone import GuestSshClient, SshConfig
 from simbox.vm import VmManager, get_vm_record, validate_vm_name
@@ -542,6 +543,7 @@ def run_vm_benchmark(
         try:
             with vm_manager.qmp_session(clean_name) as qmp:
                 for idx in range(samples):
+                    progress.update(f"QMP screendump sample {idx + 1}/{samples}")
                     frame_path = temp_dir / f"frame-{idx}.{screendump_format}"
                     saved: Path | None = None
                     t0 = time.perf_counter()
@@ -587,6 +589,7 @@ def run_vm_benchmark(
         ssh_client = GuestSshClient(ssh_config)
         ssh_samples_ms: list[float] = []
         for idx in range(samples):
+            progress.update(f"guest SSH round-trip sample {idx + 1}/{samples}")
             t_ssh = time.perf_counter()
             try:
                 ssh_client.run("true", timeout=10.0, retry_on_stale_mux=True)

@@ -684,6 +684,32 @@ class TestRunIphoneSmokeTest:
         assert res_dict["ok"] is True
         assert res_dict["passed"] is True
 
+    def test_smoke_reports_each_step_to_progress(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from simbox import progress
+
+        seen: list[str] = []
+        monkeypatch.setattr(progress, "update", seen.append)
+        bridge = self._make_mock_bridge(booted=False)
+
+        def fake_screenshot(_udid: str, dest: Path) -> Path:
+            grad_rows = [
+                bytes(b for x in range(16) for b in (x * 15, y * 15, 200)) for y in range(16)
+            ]
+            return _write_png(dest, 16, 16, grad_rows, color_type=2)
+
+        bridge.screenshot.side_effect = fake_screenshot
+        res = run_iphone_smoke_test(bridge, "ios27", screenshot_out=tmp_path / "p.png")
+        assert res.passed is True
+        assert seen[:4] == [
+            "checking guest macOS/Xcode",
+            "listing simulators",
+            "booting simulator",
+            "waiting for SpringBoard",
+        ]
+        assert seen[-2:] == ["capturing screenshot", "verifying screenshot"]
+
     def test_app_or_bundle_id_without_url_does_not_open_example_com(self, tmp_path: Path) -> None:
         bridge = self._make_mock_bridge(booted=True)
         out_png = tmp_path / "app-smoke.png"

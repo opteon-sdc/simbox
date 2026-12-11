@@ -7,6 +7,7 @@ import os
 import stat
 import struct
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -765,17 +766,32 @@ def test_setup_xcode_parts_local_and_from_vm(
         def run(self, _cmd: str, **_kw: object) -> subprocess.CompletedProcess[str]:
             out = (
                 "PKG=/Applications/Xcode.app/Contents/Resources/Packages/XcodeSystemResources.pkg\n"
+                "PKG_SIZE=7\n"
                 "V68=/Applications/Xcode.app/Contents/V68.usdz\n"
+                "V68_SIZE=junk\n"
             )
             return subprocess.CompletedProcess(["ssh"], 0, out, "")
 
         def run_stdout_to_file(
-            self, cmd: str, dest: Path, *, max_bytes: int, timeout: float = 60.0
+            self,
+            cmd: str,
+            dest: Path,
+            *,
+            max_bytes: int,
+            timeout: float = 60.0,
+            on_bytes: Callable[[int], None] | None = None,
         ) -> int:
             assert max_bytes > 0 and timeout > 0
             data = b"usdz-bytes" if "V68.usdz" in cmd else b"xar!pkg"
             dest.write_bytes(data)
+            if on_bytes is not None:
+                on_bytes(len(data))
             return len(data)
+
+    from simbox import progress
+
+    updates: list[str] = []
+    monkeypatch.setattr(progress, "update", updates.append)
 
     dm_dir = tmp_path / "devicemodels"
     vm_res = setup_x86sim_xcode_parts_from_vm(
@@ -785,6 +801,9 @@ def test_setup_xcode_parts_local_and_from_vm(
     )
     assert vm_res["source"].startswith("vm:")
     assert (dm_dir / "V68.usdz").read_bytes() == b"usdz-bytes"
+    # Known size -> percentage; unparseable size -> bytes only.
+    assert "copying XcodeSystemResources.pkg from the VM 100% (7 B/7 B)" in updates
+    assert "copying 3D device model from the VM (10 B)" in updates
 
 
 def test_doctor_native_ios_check_and_cli_native_commands(
@@ -1748,7 +1767,12 @@ def test_native_presets_and_platform_aware_runtime_disk_guard(
             return subprocess.CompletedProcess(argv, 0, str(tmp_path / "runtimes" / argv[3]), "")
         return subprocess.CompletedProcess(argv, 0, "", "")
 
+    def fake_streaming(argv: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        assert argv[1:3] == ["runtime", "fetch"]
+        return fake_run(argv)
+
     monkeypatch.setattr("simbox.x86sim.subprocess.run", fake_run)
+    monkeypatch.setattr("simbox.x86sim.run_streaming", fake_streaming)
     monkeypatch.setattr(
         "simbox.x86sim.shutil.disk_usage",
         lambda _p: type(

@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Any, BinaryIO
 if TYPE_CHECKING:
     import urllib.request
 
-from simbox import __version__
+from simbox import __version__, progress
 from simbox.errors import (
     ChecksumMismatchError,
     DiskSpaceError,
@@ -46,6 +46,7 @@ from simbox.paths import (
     find_reims_ctl,
     is_generic_system_root,
 )
+from simbox.streaming import run_streaming
 
 REIMS_RELEASES_API = "https://api.github.com/repos/steelbrain/reims-vgpu/releases"
 REIMS_REPO_URL = "https://github.com/steelbrain/reims-vgpu.git"
@@ -586,10 +587,21 @@ def _read_bounded_stream(
     deadline: float,
     url: str,
     sink: BinaryIO | None = None,
+    progress_what: str | None = None,
 ) -> bytes:
-    """Stream from an HTTP response with strict byte limit and wall-clock deadline."""
+    """Stream from an HTTP response with strict byte limit and wall-clock deadline.
+
+    When ``progress_what`` is set, the CLI activity line shows bytes received (and a
+    percentage when the server sent a usable ``Content-Length``).
+    """
     chunks: list[bytes] = []
     total_bytes = 0
+    expected_total: int | None = None
+    if progress_what is not None:
+        headers = getattr(resp, "headers", None)
+        raw_length = headers.get("Content-Length") if headers is not None else None
+        expected_total = progress.parse_content_length(raw_length)
+        progress.update(progress.transfer_status(progress_what, 0, expected_total))
     while True:
         if time.monotonic() > deadline:
             raise EngineInstallError(f"Download from {url} exceeded wall-clock deadline")
@@ -605,6 +617,8 @@ def _read_bounded_stream(
             sink.write(chunk)
         else:
             chunks.append(chunk)
+        if progress_what is not None:
+            progress.update(progress.transfer_status(progress_what, total_bytes, expected_total))
     return b"" if sink is not None else b"".join(chunks)
 
 
@@ -2603,6 +2617,7 @@ def _download_to_file(
     timeout: float = 120.0,
     *,
     max_bytes: int = MAX_ARCHIVE_DOWNLOAD_BYTES,
+    progress_what: str | None = None,
 ) -> Path:
     import http.client
     import urllib.error
@@ -2621,6 +2636,7 @@ def _download_to_file(
                 deadline=deadline,
                 url=url,
                 sink=out,
+                progress_what=progress_what,
             )
         completed = True
     except EngineInstallError:
@@ -2751,6 +2767,7 @@ def install_prebuilt_engine(
             hint="Check directory permissions or set SIMBOX_HOME to a writable path.",
         ) from exc
 
+    progress.update("checking GitHub releases")
     releases = _fetch_releases(tag=tag)
     release = select_linux_x86_64_release(releases, tag=tag, include_prerelease=include_prerelease)
 
@@ -2793,6 +2810,7 @@ def install_prebuilt_engine(
     failed_dir: Path | None = None
 
     try:
+        progress.update(f"downloading SHA256SUMS for {release.version}")
         checksums_path = _download_to_file(
             release.checksums_asset.download_url,
             download_tmp_dir / "SHA256SUMS",
@@ -2816,9 +2834,12 @@ def install_prebuilt_engine(
             download_tmp_dir / release.archive_asset.name,
             timeout=300.0,
             max_bytes=MAX_ARCHIVE_DOWNLOAD_BYTES,
+            progress_what=f"downloading reims-vgpu {release.version}",
         )
+        progress.update("verifying SHA-256 checksum")
         verified_sha256 = verify_sha256(archive_path, expected_sha256)
 
+        progress.update("extracting release archive")
         staging_dir = Path(
             tempfile.mkdtemp(prefix=f".stage-{release.version}-", dir=paths.engine_releases_dir)
         )
@@ -2835,6 +2856,7 @@ def install_prebuilt_engine(
         }
         atomic_write_json(normalized_root / "engine-manifest.json", manifest_payload)
 
+        progress.update(f"activating reims-vgpu {release.version}")
         exchanged = False
         had_existing = os.path.lexists(release_dir)
         if had_existing:
@@ -2910,23 +2932,83 @@ def install_prebuilt_engine(
     return get_engine_status(paths)
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_NINJA_PROGRESS_RE = re.compile(r"^\[([0-9]{1,7})/([0-9]{1,7})\] ")
+_CARGO_BAR_RE = re.compile(r"^\s*Building \[[=> ]*\]\s+([0-9]{1,7})/([0-9]{1,7})\b")
+_CARGO_COMPILING_RE = re.compile(r"^\s*Compiling ([A-Za-z0-9_.+-]{1,64}) v")
+_PHASE_MAX_CHARS = 60
+
+
+class _SourceBuildProgress:
+    """Turn ``scripts/install-ctl.sh`` output into spinner steps.
+
+    ``==> Phase`` lines (the script's ``say``) name the phase; ninja's ``[n/total]`` lines
+    and cargo's progress bar (forced on via ``CARGO_TERM_PROGRESS_WHEN=always``) give the
+    percentage within it; cargo's ``Compiling <crate>`` lines are the fallback detail.
+    """
+
+    def __init__(self) -> None:
+        self.phase = "building reims-vgpu"
+
+    def __call__(self, record: str) -> None:
+        line = _ANSI_ESCAPE_RE.sub("", record).rstrip()
+        if not line:
+            return
+        if line.startswith("==> "):
+            phase = line[4:].split(" (", 1)[0].strip()
+            if phase:
+                self.phase = phase[:_PHASE_MAX_CHARS]
+                progress.update(self.phase)
+            return
+        match = _NINJA_PROGRESS_RE.match(line) or _CARGO_BAR_RE.match(line)
+        if match:
+            done, total = int(match.group(1)), int(match.group(2))
+            if total > 0 and done <= total:
+                pct = done * 100 // total
+                progress.update(f"{self.phase} {pct}% ({done}/{total})")
+            return
+        compiling = _CARGO_COMPILING_RE.match(line)
+        if compiling:
+            progress.update(f"{self.phase}: compiling {compiling.group(1)}")
+
+
+def _source_build_env(env: dict[str, str]) -> dict[str, str]:
+    """Ask cargo for its progress bar even though its output is a pipe (user settings win)."""
+    out = dict(env)
+    out.setdefault("CARGO_TERM_PROGRESS_WHEN", "always")
+    out.setdefault("CARGO_TERM_PROGRESS_WIDTH", "100")
+    return out
+
+
 def _run_checked(
     cmd: list[str],
     *,
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
     timeout: float = 300.0,
+    on_output: Callable[[str], None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    """Run ``cmd`` capturing output; with ``on_output``, also stream each output line to it."""
     try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(cwd) if cwd is not None else None,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
+        if on_output is not None:
+            proc: subprocess.CompletedProcess[str] = run_streaming(
+                cmd,
+                timeout=timeout,
+                on_record=on_output,
+                cwd=str(cwd) if cwd is not None else None,
+                env=env,
+                stdin=None,  # keep the caller's stdin, exactly like the capture path
+            )
+        else:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(cwd) if cwd is not None else None,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
     except subprocess.TimeoutExpired as exc:
         raise SubprocessError(
             f"Command timed out after {timeout:.0f}s: {' '.join(cmd)}",
@@ -3074,9 +3156,11 @@ def install_engine_from_source(
         if not inside_uncloned_src:
             shared_lock_dirs.append(dest_root)
 
+    progress.update("waiting for source install lock")
     with _source_install_locks(paths, shared_lock_dirs):
         _check_source_dir_symlinks(paths, src_dir)
         if (src_dir / ".git").exists():
+            progress.update(f"fetching reims-vgpu {validated_ref}")
             _run_checked(
                 [
                     git_bin,
@@ -3095,6 +3179,7 @@ def install_engine_from_source(
             src_dir.parent.mkdir(parents=True, exist_ok=True)
             if os.path.lexists(src_dir):
                 _remove_path_force(src_dir)
+            progress.update(f"cloning reims-vgpu {validated_ref}")
             if _FULL_SHA_RE.match(validated_ref):
                 src_dir.mkdir(parents=True, exist_ok=True)
                 _run_checked([git_bin, "-C", str(src_dir), "init"])
@@ -3304,11 +3389,13 @@ def install_engine_from_source(
                 applied_vmapple_iothread_patched = qemu_patch.vmapple_iothread_patched
                 applied_legacy_hda_gated = qemu_patch.legacy_hda_gated
 
+            progress.update("building reims-ctl + QEMU (this can take 10-30 min)")
             _run_checked(
                 [bash_bin, str(install_script), "--yes"],
                 cwd=src_dir,
-                env=env,
+                env=_source_build_env(env),
                 timeout=1800.0,
+                on_output=_SourceBuildProgress(),
             )
         finally:
             if script_patched and original_script is not None:
@@ -3348,6 +3435,7 @@ def install_engine_from_source(
                     logger.warning("%s", warn_msg)
                     cleanup_warnings.append(warn_msg)
 
+        progress.update("verifying built binaries")
         # Remove stale prebuilt symlink so find_reims_ctl() resolves the freshly built binary.
         if os.path.lexists(paths.engine_current_link):
             _remove_path_force(paths.engine_current_link)

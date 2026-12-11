@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from simbox import progress
 from simbox.errors import VmError
 from simbox.vm import VmManager, parse_snapshot_list, validate_vm_name
 
@@ -746,10 +747,13 @@ def orchestrate_eacs_first_boot(
         start_attempted = False
         vm_started = False
         reset_reason = ""
+        attempt_tag = f"attempt {attempt}/{clean_attempts}"
         try:
             start_attempted = True
+            progress.update(f"starting VM ({attempt_tag})")
             vm_manager.start_vm(clean_name, headless=True)
             vm_started = True
+            progress.update(f"waiting for first-boot reset ({attempt_tag})")
 
             while True:
                 poll_timed_out = attempt_state.poll(
@@ -802,6 +806,7 @@ def orchestrate_eacs_first_boot(
                     vm_manager.stop_vm(clean_name, force=True)
             raise
 
+        progress.update(f"stopping VM after reset ({attempt_tag})")
         _stop_after_reset(vm_manager, clean_name, reset_reason, vm_dir)
 
         if clock_fn() >= deadline:
@@ -811,10 +816,12 @@ def orchestrate_eacs_first_boot(
                 hint="Increase --timeout or run 'simbox vm finish-eacs' manually.",
             )
 
+        progress.update(f"running reims-restore finish-eacs ({attempt_tag})")
         eacs_res = vm_manager.finish_eacs(clean_name)
         if eacs_res.completed:
             snapshot_taken = False
             if take_snapshots and not _snapshot_exists(vm_manager, clean_name, "post-eacs"):
+                progress.update("taking snapshot 'post-eacs'")
                 vm_manager.snapshot_take(clean_name, "post-eacs")
                 snapshot_taken = True
 
