@@ -43,7 +43,7 @@ from simbox.paths import (
     find_x86sim_binary,
     xdg_data_home,
 )
-from simbox.streaming import run_streaming
+from simbox.streaming import run_streaming, tidy_output
 
 if TYPE_CHECKING:
     from simbox.iphone import GuestSshClient
@@ -1586,7 +1586,11 @@ def _run_x86sim(
         )
 
     if proc.returncode not in allowed_returncodes:
-        stderr_snippet = (proc.stderr.strip() or proc.stdout.strip())[:500]
+        if on_output is not None:
+            # Streamed (progress-heavy) output: the cause is at the end, not the start.
+            stderr_snippet = (tidy_output(proc.stderr) or tidy_output(proc.stdout))[-500:]
+        else:
+            stderr_snippet = (proc.stderr.strip() or proc.stdout.strip())[:500]
         hint = (
             "Install libfuse2 or run with APPIMAGE_EXTRACT_AND_RUN=1."
             if is_appimage and _is_appimage_fuse_error(proc.stderr, proc.stdout)

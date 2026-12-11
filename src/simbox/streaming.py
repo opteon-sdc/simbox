@@ -28,7 +28,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import IO, Any
 
-__all__ = ["DEFAULT_MAX_CAPTURE_BYTES", "StreamingResult", "run_streaming"]
+__all__ = ["DEFAULT_MAX_CAPTURE_BYTES", "StreamingResult", "run_streaming", "tidy_output"]
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +38,27 @@ _READ_CHUNK = 65536
 _POST_EXIT_DRAIN_SECONDS = 2.0
 _TERM_GRACE_SECONDS = 0.5
 _KILL_WAIT_SECONDS = 2.0
+
+
+DEFAULT_TIDY_MAX_LINES = 200
+
+
+def tidy_output(text: str, *, max_lines: int = DEFAULT_TIDY_MAX_LINES) -> str:
+    """Make captured output readable in an error message.
+
+    Progress meters redraw a line with ``\\r`` many times (curl, cargo's bar, git); keep
+    only each line's final state, drop blank lines, and keep the last ``max_lines`` lines,
+    which is where a failure's cause is.
+    """
+    lines: list[str] = []
+    for raw in text.split("\n"):
+        segments = [seg for seg in raw.split("\r") if seg.strip()]
+        if segments:
+            lines.append(segments[-1].rstrip())
+    if len(lines) > max_lines:
+        omitted = len(lines) - max_lines
+        lines = [f"[... {omitted} earlier lines omitted ...]", *lines[-max_lines:]]
+    return "\n".join(lines)
 
 
 class StreamingResult(subprocess.CompletedProcess[str]):

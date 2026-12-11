@@ -126,6 +126,29 @@ class TestRunStreaming:
             )
 
 
+class TestTidyOutput:
+    def test_collapses_redraws_and_blank_lines(self) -> None:
+        text = (
+            "   Compiling a v1\n"
+            "    Building [=>  ] 1/3: a\r    Building [==> ] 2/3: b\r\n"
+            "\n"
+            "error: linker failed\n"
+        )
+        assert streaming.tidy_output(text) == (
+            "   Compiling a v1\n    Building [==> ] 2/3: b\nerror: linker failed"
+        )
+
+    def test_keeps_tail_with_marker(self) -> None:
+        text = "\n".join(f"line {i}" for i in range(10))
+        assert streaming.tidy_output(text, max_lines=3) == (
+            "[... 7 earlier lines omitted ...]\nline 7\nline 8\nline 9"
+        )
+
+    def test_empty(self) -> None:
+        assert streaming.tidy_output("") == ""
+        assert streaming.tidy_output("\r\r\n  \n") == ""
+
+
 class TestRunCheckedStreaming:
     def test_streams_and_reports_failure_tail(self) -> None:
         records: list[str] = []
@@ -135,6 +158,20 @@ class TestRunCheckedStreaming:
         assert "step 1" in records
         assert excinfo.value.returncode == 2
         assert "boom" in excinfo.value.message
+
+    def test_failure_detail_has_no_progress_redraws(self) -> None:
+        code = (
+            "import sys\n"
+            "for i in range(500):\n"
+            "    sys.stderr.write(f'    Building [=>] {i}/500\\r')\n"
+            "sys.stderr.write('\\nerror: could not compile `x`\\n')\n"
+            "sys.exit(101)\n"
+        )
+        with pytest.raises(SubprocessError) as excinfo:
+            _run_checked(_py(code), timeout=10.0, on_output=lambda _r: None)
+        message = excinfo.value.message
+        assert message.endswith("    Building [=>] 499/500\nerror: could not compile `x`")
+        assert "Building [=>] 0/500" not in message
 
     def test_timeout_translates_to_subprocess_error(self) -> None:
         with pytest.raises(SubprocessError, match="timed out"):

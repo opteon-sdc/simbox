@@ -46,7 +46,7 @@ from simbox.paths import (
     find_reims_ctl,
     is_generic_system_root,
 )
-from simbox.streaming import run_streaming
+from simbox.streaming import run_streaming, tidy_output
 
 REIMS_RELEASES_API = "https://api.github.com/repos/steelbrain/reims-vgpu/releases"
 REIMS_REPO_URL = "https://github.com/steelbrain/reims-vgpu.git"
@@ -3021,7 +3021,11 @@ def _run_checked(
         ) from exc
 
     if proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip() or "no output"
+        if on_output is not None:
+            # Streamed output is full of progress redraws; report what is readable.
+            detail = tidy_output(proc.stderr) or tidy_output(proc.stdout) or "no output"
+        else:
+            detail = proc.stderr.strip() or proc.stdout.strip() or "no output"
         raise SubprocessError(
             f"Command failed (exit {proc.returncode}): {' '.join(cmd)}\n{detail}",
             cmd=cmd,
