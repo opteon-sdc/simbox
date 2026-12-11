@@ -13,7 +13,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from simbox.engine import EngineStatus, get_engine_status
+from simbox.engine import EngineStatus, analyze_build_path, get_engine_status
 from simbox.errors import HostCheckError, SimboxError, VmError
 from simbox.optimize import (
     _MAX_TOML_BYTES,
@@ -715,6 +715,36 @@ def _check_host_libs() -> CheckResult:
             if pkg_hints
             else "Install the missing runtime shared libraries."
         ),
+    )
+
+
+def _check_build_path() -> CheckResult:
+    """Flag PATH entries with whitespace that would break a QEMU source build."""
+    analysis = analyze_build_path(os.environ)
+    if not analysis.changed:
+        return CheckResult(
+            name="build_path",
+            severity=Severity.OK,
+            summary="PATH has no entries containing whitespace",
+        )
+    dropped = ", ".join(repr(entry) for entry in analysis.dropped_entries)
+    if analysis.lost_tools:
+        lost = ", ".join(analysis.lost_tools)
+        return CheckResult(
+            name="build_path",
+            severity=Severity.WARN,
+            summary=f"{lost} only reachable via PATH entries containing whitespace",
+            detail=f"'engine install --from-source' drops these entries: {dropped}",
+            fix_hint=(
+                f"Install {lost} in a directory without spaces, or run simbox from a "
+                "venv whose path has no spaces (e.g. './.venv/bin/simbox')."
+            ),
+        )
+    return CheckResult(
+        name="build_path",
+        severity=Severity.OK,
+        summary="PATH entries containing whitespace will be skipped for source builds",
+        detail=dropped,
     )
 
 
@@ -2008,6 +2038,7 @@ def run_doctor(paths: SimboxPaths, profile_name: str | None = None) -> DoctorRep
 
     disk_check, disk_free_gib, disk_fstype = _check_disk(paths, min_free_gb)
     host_libs_check = _check_host_libs()
+    build_path_check = _check_build_path()
     engine_status: EngineStatus | None
     try:
         engine_status = get_engine_status(paths)
@@ -2045,6 +2076,7 @@ def run_doctor(paths: SimboxPaths, profile_name: str | None = None) -> DoctorRep
         resources_check,
         disk_check,
         host_libs_check,
+        build_path_check,
         engine_check,
         mglru_check,
         kvm_tuning_check,

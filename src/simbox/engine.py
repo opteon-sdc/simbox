@@ -1399,6 +1399,92 @@ def _normalize_pkg_config_env(
             env[var_name] = os.pathsep.join(normalized)
 
 
+_BUILD_REQUIRED_TOOLS: tuple[str, ...] = ("python3", "cargo")
+
+
+@dataclass(frozen=True, slots=True)
+class BuildPathAnalysis:
+    """Result of filtering ``PATH`` for reims-vgpu's ``scripts/install-ctl.sh``.
+
+    QEMU's ``configure`` expands the ``python3`` it finds on ``PATH`` unquoted, so
+    an interpreter under a directory containing whitespace (e.g. a ``uv run`` venv
+    in ``~/My Projects/...``) breaks with ``python venv creation failed``.
+    """
+
+    original_path: str | None
+    sanitized_path: str | None
+    dropped_entries: tuple[str, ...]
+    lost_tools: tuple[str, ...]
+
+    @property
+    def changed(self) -> bool:
+        return bool(self.dropped_entries)
+
+
+def analyze_build_path(
+    env: Mapping[str, str],
+    *,
+    required_tools: Sequence[str] = _BUILD_REQUIRED_TOOLS,
+) -> BuildPathAnalysis:
+    """Drop ``PATH`` entries containing whitespace/control chars, keeping all others.
+
+    ``lost_tools`` lists entries of ``required_tools`` that resolve on the original
+    ``PATH`` but only through dropped entries, so the source build cannot find them.
+    """
+    raw_path = env.get("PATH")
+    if raw_path is None:
+        return BuildPathAnalysis(None, None, (), ())
+    kept: list[str] = []
+    dropped: list[str] = []
+    for entry in raw_path.split(os.pathsep):
+        if _has_unsafe_pkg_config_chars(entry):
+            dropped.append(entry)
+        else:
+            kept.append(entry)
+    sanitized = os.pathsep.join(kept)
+    if not dropped:
+        return BuildPathAnalysis(raw_path, raw_path, (), ())
+    lost = tuple(
+        tool
+        for tool in required_tools
+        if _which_in_path(tool, raw_path) is not None and _which_in_path(tool, sanitized) is None
+    )
+    return BuildPathAnalysis(raw_path, sanitized, tuple(dropped), lost)
+
+
+def _sanitize_build_path_env(env: dict[str, str]) -> BuildPathAnalysis:
+    """Apply :func:`analyze_build_path` to ``env`` in place, or raise if tools are lost."""
+    analysis = analyze_build_path(env)
+    if analysis.lost_tools:
+        lost = ", ".join(analysis.lost_tools)
+        dropped = ", ".join(repr(entry) for entry in analysis.dropped_entries)
+        raise EngineInstallError(
+            f"Source build needs {lost}, but it is only on PATH under a directory "
+            f"containing whitespace ({dropped}), which breaks QEMU's configure",
+            hint=(
+                f"Install {lost} in a directory without spaces (e.g. /usr/bin or ~/.cargo/bin), "
+                "or run simbox from a checkout/venv whose path has no spaces "
+                "(e.g. './.venv/bin/simbox' instead of 'uv run simbox')."
+            ),
+        )
+    if analysis.changed and analysis.sanitized_path is not None:
+        logger.info(
+            "Dropping %d PATH entr%s containing whitespace for the source build: %s",
+            len(analysis.dropped_entries),
+            "y" if len(analysis.dropped_entries) == 1 else "ies",
+            ", ".join(analysis.dropped_entries),
+        )
+        env["PATH"] = analysis.sanitized_path
+    # QEMU's configure honors $PYTHON before PATH lookup; an unsafe value breaks it the same way.
+    python_override = env.get("PYTHON")
+    if python_override is not None and _has_unsafe_pkg_config_chars(python_override):
+        logger.info(
+            "Ignoring PYTHON=%r for the source build (contains whitespace)", python_override
+        )
+        del env["PYTHON"]
+    return analysis
+
+
 def _pkg_config_exists(
     pkg: str,
     *,
@@ -3004,6 +3090,11 @@ def install_engine_from_source(
     ``scripts/install-ctl.sh`` (which runs with ``cwd=src_dir``) observe
     identical ``pkg-config`` settings. When ``optimize_tcg=False``, those
     environment variables are passed through unmodified.
+
+    ``PATH`` entries containing whitespace (such as a ``uv run`` venv under
+    ``~/My Projects/...``) are dropped for the build because QEMU's
+    ``configure`` cannot use a ``python3`` there; if that leaves no ``python3`` or
+    ``cargo`` reachable, an :class:`EngineInstallError` is raised before cloning.
     """
     validated_ref = _validate_git_ref(ref)
     if disable_spice is not None and not isinstance(disable_spice, bool):
@@ -3045,6 +3136,7 @@ def install_engine_from_source(
     src_dir = paths.engine_source_dir
     _check_source_dir_symlinks(paths, src_dir)
     env = dict(os.environ)
+    _sanitize_build_path_env(env)
     if optimize_tcg:
         _normalize_pkg_config_env(env)
     env["REIMS_INSTALL_SKIP_HOST_CHECKS"] = "1"
