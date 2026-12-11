@@ -12,7 +12,7 @@ from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from simbox import __version__
+from simbox import __version__, progress
 from simbox.errors import DriverError, IphoneBridgeError, SimboxError, SshError, VmError
 from simbox.paths import SimboxPaths
 
@@ -2826,6 +2826,7 @@ def _handle_vm_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
             script_args.extend(["--sim-udid", args.sim_udid])
         bridge = _resolve_attr("IphoneBridge")(_resolve_attr("GuestSshClient")(ssh_cfg))
         with _resolve_guest_script("debloat-macos.sh", paths) as script:
+            progress.update("running debloat-macos.sh in the guest")
             _print_output(bridge.run_guest_script(script, args=script_args))
         return 0
 
@@ -2834,6 +2835,7 @@ def _handle_vm_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
         script_args = ["--boot"] if args.boot else []
         bridge = _resolve_attr("IphoneBridge")(_resolve_attr("GuestSshClient")(ssh_cfg))
         with _resolve_guest_script("bootstrap-simulator.sh", paths) as script:
+            progress.update("running bootstrap-simulator.sh in the guest")
             _print_output(bridge.run_guest_script(script, args=script_args))
         return 0
 
@@ -2981,7 +2983,8 @@ def _handle_iphone_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
                 hint="Install the OpenSSH client package on the host.",
             )
         try:
-            proc = subprocess.run(argv, check=False)
+            with progress.suspended():
+                proc = subprocess.run(argv, check=False)
         except OSError as exc:
             raise SshError(f"Failed to start SSH reverse tunnel: {exc}") from exc
         return proc.returncode
@@ -3940,7 +3943,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         try:
-            rc = _handle_command(args)
+            label = progress.command_label(sys.argv[1:] if argv is None else argv)
+            with progress.spinner(label, enabled=progress.progress_enabled(json_output=want_json)):
+                rc = _handle_command(args)
         except SimboxError as exc:
             if want_json:
                 payload: dict[str, Any] = {

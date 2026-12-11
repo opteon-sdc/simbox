@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any
 
+from simbox import progress
 from simbox._png import MAX_PNG_FILE_BYTES, validate_png_file_with_identity
 from simbox.errors import IphoneBridgeError, SshError
 from simbox.paths import SimboxPaths
@@ -2055,8 +2056,13 @@ class GuestSshClient:
         display_path: Path,
         max_bytes: int,
         timeout: float = 60.0,
+        on_bytes: Callable[[int], None] | None = None,
     ) -> int:
-        """Stream SSH stdout to dest_name anchored to an open directory file descriptor."""
+        """Stream SSH stdout to dest_name anchored to an open directory file descriptor.
+
+        ``on_bytes`` (if given) receives the running byte total after every chunk written;
+        an exception from it is ignored so progress reporting never breaks the transfer.
+        """
         action = "SSH command"
         clean_timeout = _validate_timeout_float(
             timeout, "timeout", max_value=_MAX_HOST_SSH_TIMEOUT_SECS
@@ -2202,6 +2208,11 @@ class GuestSshClient:
                                     f"SSH command stdout exceeded maximum size of {max_bytes} bytes"
                                 )
                             out_fh.write(chunk)
+                            if on_bytes is not None:
+                                try:
+                                    on_bytes(total_bytes)
+                                except Exception:
+                                    on_bytes = None
                 except OSError as exc:
                     raise SshError(
                         f"Failed to write SSH command stdout to {display_path}: {exc}"
@@ -2272,6 +2283,7 @@ class GuestSshClient:
         *,
         max_bytes: int,
         timeout: float = 60.0,
+        on_bytes: Callable[[int], None] | None = None,
     ) -> int:
         """Run an SSH command streaming raw stdout directly to dest_path up to max_bytes."""
         clean_timeout = _validate_timeout_float(
@@ -2304,6 +2316,7 @@ class GuestSshClient:
                 display_path=clean_dest,
                 max_bytes=max_bytes,
                 timeout=clean_timeout,
+                on_bytes=on_bytes,
             )
         finally:
             with contextlib.suppress(OSError):
@@ -3812,6 +3825,7 @@ class IphoneBridge:
         clean_timeout = _validate_timeout_float(timeout, "timeout")
         udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
         raw_cmd = _simctl_cmd(f"boot {shlex.quote(udid)}")
+        progress.update(f"booting simulator {udid}")
         try:
             proc = self.ssh.run(
                 _wrap_guest_timeout(raw_cmd, clean_timeout),
@@ -3828,6 +3842,7 @@ class IphoneBridge:
         clean_timeout = _validate_timeout_float(timeout, "timeout")
         udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
         raw_cmd = _simctl_cmd(f"bootstatus {shlex.quote(udid)} -b")
+        progress.update("waiting for SpringBoard to finish booting")
         proc = self.ssh.run(
             _wrap_guest_timeout(raw_cmd, clean_timeout),
             timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
@@ -3955,6 +3970,7 @@ class IphoneBridge:
         )
         cmd = f"bash -c {shlex.quote(install_script)}"
 
+        progress.update(f"uploading and installing {app_path.name}")
         try:
             proc = self.ssh.run_stream_stdin(
                 cmd,
