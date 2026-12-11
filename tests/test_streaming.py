@@ -190,6 +190,40 @@ class TestRuntimeFetchProgress:
     def test_parse_curl_size(self, token: str, expected: int | None) -> None:
         assert _parse_curl_size(token) == expected
 
+    def test_curl_8_23_meter_with_blank_time_left(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Captured from curl 8.23.0: "Time Left" is blank at 99-100%, giving 11 fields.
+        seen: list[str] = []
+        monkeypatch.setattr(progress, "update", seen.append)
+        parser = _RuntimeFetchProgress("24R362")
+        for record in [
+            "  % Total    % Received % Xferd  Average Speed  Time    Time    Time   Current",
+            "                                 Dload  Upload  Total   Spent   Left   Speed",
+            "  0      0   0      0   0      0      0      0                              0",
+            " 24 28.60M  24  7.14M   0      0  7.06M      0   00:04   00:01   00:03  7.06M",
+            " 99 28.60M  99 28.58M   0      0  6.23M      0   00:04   00:04          6.23M",
+            "100 28.60M 100 28.60M   0      0  5.99M      0   00:04   00:04          6.23M",
+        ]:
+            parser(record)
+        assert seen[0] == "downloading 24% (7.1 MiB/28.6 MiB) ETA 00:03"
+        assert seen[1] == "downloading 99% (28.6 MiB/28.6 MiB)"
+        assert seen[2] == "downloading 100% (28.6 MiB/28.6 MiB)"
+        assert seen[3] == "decrypting and unpacking runtime 24R362"
+
+    def test_rounded_sizes_never_show_done_early(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        seen: list[str] = []
+        monkeypatch.setattr(progress, "update", seen.append)
+        parser = _RuntimeFetchProgress("b")
+        parser(" 99 10.2G  99 10.2G    0     0  50.0M      0  0:03:29  0:03:28  0:00:01 51.0M")
+        assert seen == ["downloading 99% (10.2 GiB/10.2 GiB) ETA 0:00:01"]
+
+    def test_non_meter_digit_lines_ignored(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        seen: list[str] = []
+        monkeypatch.setattr(progress, "update", seen.append)
+        parser = _RuntimeFetchProgress("b")
+        for record in ["2026 files unpacked", "250 abc 3 def", "101 1G 101 1G"]:
+            parser(record)
+        assert seen == []
+
     def test_meter_resume_and_unpack(self, monkeypatch: pytest.MonkeyPatch) -> None:
         seen: list[str] = []
         monkeypatch.setattr(progress, "update", seen.append)
@@ -204,8 +238,8 @@ class TestRuntimeFetchProgress:
             "decrypting...",
         ]:
             parser(record)
-        assert seen[0] == "downloading runtime 24B91016s 66% (2.0 GiB/3.0 GiB) ETA 0:00:20"
-        assert seen[1] == "downloading runtime 24B91016s 100% (3.0 GiB/3.0 GiB)"
+        assert seen[0] == "downloading 66% (2.0 GiB/3.0 GiB) ETA 0:00:20"
+        assert seen[1] == "downloading 100% (3.0 GiB/3.0 GiB)"
         assert seen[2:] == ["decrypting and unpacking runtime 24B91016s"] * 2
 
 
@@ -235,6 +269,38 @@ class TestAuthPromptDetection:
         self._proc(tmp_path, 500, "evil) S 100 (sudo", 100)  # comm with parens
         (tmp_path / "600").mkdir()  # unreadable/missing stat
         assert progress.auth_prompt_pending(100, proc_root=str(tmp_path)) is False
+
+    @staticmethod
+    def _kids(root: Path, pid: int, children: list[int]) -> None:
+        task = root / str(pid) / "task" / str(pid)
+        task.mkdir(parents=True, exist_ok=True)
+        (task / "children").write_text("".join(f"{c} " for c in children))
+
+    def test_fast_children_walk(self, tmp_path: Path) -> None:
+        self._proc(tmp_path, 100, "python3", 1)
+        self._proc(tmp_path, 200, "bash", 100)
+        self._proc(tmp_path, 300, "sudo", 200)
+        self._proc(tmp_path, 900, "sudo", 1)  # not ours: never visited by the walk
+        self._kids(tmp_path, 100, [200])
+        self._kids(tmp_path, 200, [300])
+        self._kids(tmp_path, 300, [])
+        self._kids(tmp_path, 900, [])
+        assert progress.auth_prompt_pending(100, proc_root=str(tmp_path)) is True
+        # Authenticated: sudo now has a child, so nothing is waiting on the terminal.
+        self._proc(tmp_path, 301, "pacman", 300)
+        self._kids(tmp_path, 300, [301])
+        self._kids(tmp_path, 301, [])
+        assert progress.auth_prompt_pending(100, proc_root=str(tmp_path)) is False
+
+    def test_fast_walk_survives_cycles(self, tmp_path: Path) -> None:
+        self._proc(tmp_path, 100, "python3", 1)
+        self._proc(tmp_path, 200, "bash", 100)
+        self._kids(tmp_path, 100, [200])
+        self._kids(tmp_path, 200, [100])
+        assert progress.auth_prompt_pending(100, proc_root=str(tmp_path)) is False
+
+    def test_real_proc_does_not_report_prompt_for_this_test(self) -> None:
+        assert progress.auth_prompt_pending() is False
 
     def test_missing_proc_root(self, tmp_path: Path) -> None:
         assert progress.auth_prompt_pending(1, proc_root=str(tmp_path / "none")) is False

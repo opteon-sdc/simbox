@@ -41,10 +41,14 @@ _ASCII_FRAMES: tuple[str, ...] = ("|", "/", "-", "\\")
 _CLEAR_LINE = "\r\x1b[2K"
 _DEFAULT_DELAY = 0.3
 _DEFAULT_INTERVAL = 0.1
-_AUTH_CHECK_INTERVAL = 0.5
+# Fallback (full /proc scan) is ~10 ms, so it is rate-limited; the children walk is not.
+_SLOW_AUTH_CHECK_SECONDS = 0.002
+_SLOW_AUTH_CHECK_INTERVAL = 0.5
+_MAX_DESCENDANTS = 4096
 # Programs that may prompt for a password on the controlling terminal (/dev/tty).
 _AUTH_PROMPTERS = frozenset({b"sudo", b"doas", b"pkexec", b"su", b"run0"})
 _MAX_LABEL_WORDS = 4
+_MIN_LABEL_CHARS = 8
 
 _active: Spinner | None = None
 _active_lock = threading.Lock()
@@ -84,14 +88,58 @@ def _read_proc_stat(proc_root: str, pid: str) -> tuple[bytes, int] | None:
     return data[lparen + 1 : rparen], int(fields[1])
 
 
+def _read_children(proc_root: str, pid: int) -> list[int] | None:
+    """Children of ``pid`` from ``/proc/<pid>/task/*/children``; None if unsupported."""
+    try:
+        tasks = os.listdir(f"{proc_root}/{pid}/task")
+    except OSError:
+        return None
+    kids: list[int] = []
+    readable = False
+    for tid in tasks:
+        try:
+            with open(f"{proc_root}/{pid}/task/{tid}/children", "rb") as fh:
+                data = fh.read(65536)
+        except OSError:
+            continue
+        readable = True
+        kids.extend(int(tok) for tok in data.split() if tok.isdigit())
+    return kids if readable else None
+
+
+def _auth_prompt_pending_fast(root: int, proc_root: str) -> bool | None:
+    """Walk only ``root``'s descendants; None when the kernel lacks ``children`` files."""
+    first = _read_children(proc_root, root)
+    if first is None:
+        return None
+    stack = list(first)
+    seen: set[int] = {root}
+    while stack and len(seen) < _MAX_DESCENDANTS:
+        pid = stack.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        kids = _read_children(proc_root, pid) or []
+        if not kids:
+            parsed = _read_proc_stat(proc_root, str(pid))
+            if parsed is not None and parsed[0] in _AUTH_PROMPTERS:
+                return True
+        stack.extend(kids)
+    return False
+
+
 def auth_prompt_pending(root_pid: int | None = None, *, proc_root: str = "/proc") -> bool:
     """True when a descendant of ``root_pid`` is sudo/doas/... with no child of its own.
 
     Such a process is most likely waiting for a password on the terminal, so the spinner
     must not draw over its prompt. Once authenticated it forks the real command and stops
-    counting. Non-Linux hosts (no ``/proc``) always return False.
+    counting. Uses the cheap ``/proc/<pid>/task/*/children`` walk when the kernel offers
+    it, else a full ``/proc`` scan. Non-Linux hosts (no ``/proc``) always return False.
     """
     root = os.getpid() if root_pid is None else root_pid
+    fast = _auth_prompt_pending_fast(root, proc_root)
+    if fast is not None:
+        return fast
     try:
         entries = os.listdir(proc_root)
     except OSError:
@@ -304,7 +352,7 @@ class Spinner:
         self._frame_index += 1
         elapsed = format_elapsed(self.elapsed)
         label = self._label or "working"
-        text = f"{label}: {self._detail}" if self._detail else label
+        detail = self._detail
         tail = f"{self._ellipsis} {elapsed}"
         try:
             width = shutil.get_terminal_size(fallback=(80, 24)).columns
@@ -314,9 +362,23 @@ class Spinner:
         # shorten the text rather than the elapsed time when space runs out.
         max_len = max(width - 1, 8)
         room = max_len - len(frame) - 1 - len(tail)
+        text = self._fit_text(label, detail, room)
         if room < 1:
             return f"{frame} {text}{tail}"[:max_len]
         return f"{frame} {text[:room]}{tail}"
+
+    def _fit_text(self, label: str, detail: str, room: int) -> str:
+        """Join label and detail, shortening the label first: the detail is the live part."""
+        if not detail:
+            return label
+        text = f"{label}: {detail}"
+        if len(text) <= room:
+            return text
+        label_room = room - len(detail) - 2
+        if label_room >= _MIN_LABEL_CHARS:
+            marker = "…" if self._ellipsis == "…" else "~"
+            return f"{label[: label_room - 1]}{marker}: {detail}"
+        return detail
 
     def _draw(self) -> None:
         with self._lock:
@@ -340,18 +402,22 @@ class Spinner:
         pending = auth_prompt_pending()
         with self._lock:
             self._auth_hold = pending
-            if pending:
-                self._clear_locked()
+            if pending and self._drawn:
+                # Never erase: the prompt may already sit on this line after the spinner
+                # text. Abandon the line instead; the next frame starts a fresh one.
+                self._drawn = False
 
     def _run(self) -> None:
         if self._stop.wait(self._delay):
             return
-        next_auth_check = 0.0
+        next_slow_check = 0.0
         while not self._stop.is_set():
+            # Check right before every frame so a password prompt is never drawn over.
             now = time.monotonic()
-            if now >= next_auth_check:
+            if now >= next_slow_check:
                 self._check_auth_prompt()
-                next_auth_check = now + _AUTH_CHECK_INTERVAL
+                if time.monotonic() - now > _SLOW_AUTH_CHECK_SECONDS:
+                    next_slow_check = now + _SLOW_AUTH_CHECK_INTERVAL
             self._draw()
             if self._stop.wait(self._interval):
                 break

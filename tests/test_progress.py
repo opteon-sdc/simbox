@@ -222,23 +222,41 @@ def test_update_is_noop_without_active_spinner() -> None:
     progress.update("nothing listens")
 
 
-def test_detail_rendering_keeps_elapsed_when_truncated(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_detail_rendering_shortens_label_before_detail(monkeypatch: pytest.MonkeyPatch) -> None:
     term = _TtyBuffer()
     monkeypatch.setattr(sys, "stderr", term)
+    width = [100]
     monkeypatch.setattr(
-        progress.shutil, "get_terminal_size", lambda fallback: os.terminal_size((40, 24))
+        progress.shutil, "get_terminal_size", lambda fallback: os.terminal_size((width[0], 24))
     )
-    with progress.spinner("engine install", enabled=True) as spin:
+
+    def last_line() -> str:
+        return term.getvalue().split("\r\x1b[2K")[-1]
+
+    with progress.spinner("native runtime fetch 24R362", enabled=True) as spin:
         assert spin is not None
-        progress.update("downloading reims-vgpu v1.2.3 45% (120.0 MiB/266.7 MiB)")
+        progress.update("downloading 21% (799.5 MiB/3.5 GiB) ETA 0:01:00")
+        # Fits: full label and detail.
         spin._draw()
-        line = term.getvalue().split("\r\x1b[2K")[-1]
-        assert line.startswith("⠋ engine install: downloading")
+        assert last_line() == (
+            "⠋ native runtime fetch 24R362: downloading 21% (799.5 MiB/3.5 GiB) ETA 0:01:00… 0s"
+        )
+        # Tight: the label is shortened, the live detail and elapsed time survive.
+        width[0] = 70
+        spin._draw()
+        line = last_line()
+        assert line == "⠙ native runtim…: downloading 21% (799.5 MiB/3.5 GiB) ETA 0:01:00… 0s"
+        assert len(line) == 69
+        # Very tight: the label is dropped, the detail is cut, elapsed still shown.
+        width[0] = 40
+        spin._draw()
+        line = last_line()
+        assert line.startswith("⠹ downloading 21% (")
         assert line.endswith("… 0s")
         assert len(line) == 39
         progress.update("")
         spin._draw()
-        assert term.getvalue().split("\r\x1b[2K")[-1].startswith("⠙ engine install… ")
+        assert last_line().startswith("⠸ native runtime fetch 24R362… ")
 
 
 class _FakeResp:
@@ -291,13 +309,33 @@ def test_spinner_hides_while_password_prompt_pending(monkeypatch: pytest.MonkeyP
         assert "engine install" in term.getvalue()
 
         pending[0] = True
+        before = term.getvalue()
         spin._check_auth_prompt()
-        assert term.getvalue().endswith("\r\x1b[2K")  # line erased for the prompt
+        # Nothing is written: the prompt may already be on the line, so it must survive.
+        assert term.getvalue() == before
+        term.write("[sudo] password for user: ")
         held = term.getvalue()
         spin._draw()
         assert term.getvalue() == held
 
+        # The user answers the prompt (the newline comes from their Enter key).
+        term.write("\n")
         pending[0] = False
         spin._check_auth_prompt()
         spin._draw()
-        assert "engine install" in term.getvalue()[len(held) :]
+        assert "engine install" in term.getvalue()[len(held) + 1 :]
+        assert "[sudo] password for user: \n" in term.getvalue()
+
+
+def test_stopping_while_prompt_pending_keeps_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+    term = _TtyBuffer()
+    monkeypatch.setattr(sys, "stderr", term)
+    monkeypatch.setattr(progress, "auth_prompt_pending", lambda: True)
+    spin = progress.Spinner("engine install", stream=term, delay=3600.0)
+    spin.start()
+    spin._draw()
+    spin._check_auth_prompt()
+    term.write("[sudo] password for user: ")
+    held = term.getvalue()
+    spin.stop()
+    assert term.getvalue() == held

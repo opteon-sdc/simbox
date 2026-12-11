@@ -1467,19 +1467,31 @@ class _RuntimeFetchProgress:
             self._resumed = int(resume.group(1))
             return
         words = record.split()
-        if len(words) >= 12 and words[0].isascii() and words[0].isdigit():
+        # "% Total % Received ..." are always the first four columns; later ones (time
+        # left, speed) go blank on some curl versions (8.23 leaves "Time Left" empty at
+        # 99-100%), so never rely on a fixed column count.
+        if (
+            len(words) >= 4
+            and words[0].isascii()
+            and words[0].isdigit()
+            and words[2].isascii()
+            and words[2].isdigit()
+            and int(words[0]) <= 100
+        ):
             total = _parse_curl_size(words[1])
             received = _parse_curl_size(words[3])
             if total is None or received is None or total <= 0:
                 return
             total += self._resumed
             received += self._resumed
-            status = progress.transfer_status(f"downloading runtime {self._build}", received, total)
-            eta = words[10]
-            if _CURL_TIME_RE.match(eta) and received < total:
-                status += f" ETA {eta}"
+            finished = words[0] == "100"
+            # curl's sizes are rounded ("10.2G"), so only its own 100 means done.
+            shown = received if finished else min(received, total - 1)
+            status = progress.transfer_status("downloading", shown, total)
+            if not finished and len(words) >= 12 and _CURL_TIME_RE.match(words[10]):
+                status += f" ETA {words[10]}"
             progress.update(status)
-            if received >= total:
+            if finished:
                 self._download_done = True
                 progress.update(f"decrypting and unpacking runtime {self._build}")
             return
